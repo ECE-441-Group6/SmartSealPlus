@@ -1,150 +1,208 @@
-# Provides optional local Ollama image analysis with a sensor-only fallback.
+"""Event photo analysis on the Pi with Ollama: is the seal visibly tampered with?
+
+SMARTSEAL_AI_PROVIDER chooses who looks at the photo:
+    ollama  (default)  A local vision model through Ollama (default moondream).
+                       Nothing leaves the Pi.
+    none               No photo analysis; a summary of the sensor alerts.
+
+What makes it fast:
+    - the model stays loaded in memory (keep_alive) and is loaded once when
+      the gateway starts (warm_up), so no event waits for a model load;
+    - the photo is shrunk to 512 px before sending (the model looks at a
+      small image anyway; a full 1280x720 photo only adds work);
+    - a short question and a short, fixed-format answer (JSON with a fixed
+      list of labels), because on the Pi's CPU every word written costs time.
+
+If Ollama is not running, too slow, or answers nonsense, the event gets the
+sensor-only summary, so analysis can never stop the gateway.
+"""
+
 import base64
+import io
 import ipaddress
 import json
 import os
-from urllib.request import (
-    HTTPRedirectHandler,
-    ProxyHandler,
-    Request,
-    build_opener,
+from urllib.error import HTTPError
+from urllib.parse import urlsplit, urlunsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+from .rules import alerts_for
+
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434/api/generate")
+OLLAMA_MODEL = os.getenv("OLLAMA_VISION_MODEL", "moondream")
+OLLAMA_TIMEOUT_SECONDS = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "90"))
+# -1 = keep the model in memory for as long as Ollama runs.
+OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "-1")
+
+MAX_IMAGE_SIDE = 512
+MAX_ANSWER_TOKENS = 100      # enough for the label and a one-sentence reason
+CONTEXT_TOKENS = 2048        # image + short prompt fit easily; smaller = faster
+MAX_RESPONSE_BYTES = 1024 * 1024
+
+LABELS = ("INTACT", "POSSIBLE DAMAGE", "DAMAGED", "INCONCLUSIVE")
+
+PROMPT = (
+    "This photo shows a security seal on a medical shipment. "
+    "Is the seal broken, opened, removed or damaged? "
+    "Answer with a label: INTACT (seal looks fine), POSSIBLE DAMAGE, "
+    "DAMAGED, or INCONCLUSIVE (seal not visible or photo unclear). "
+    "Then give a reason of at most 15 words describing what you see, "
+    "and say whether a person is visible."
 )
-from urllib.parse import urlsplit
 
-if __package__:
-    from .alert_manager import TEMP_HIGH, TEMP_LOW
-else:
-    from alert_manager import TEMP_HIGH, TEMP_LOW
+# Ollama forces the answer into this shape, so it can always be read.
+ANSWER_FORMAT = {
+    "type": "object",
+    "properties": {
+        "label": {"type": "string", "enum": list(LABELS)},
+        "reason": {"type": "string"},
+        "person_visible": {"type": "boolean"},
+    },
+    "required": ["label", "reason", "person_visible"],
+}
 
 
-MAX_ANALYSIS_IMAGE_BYTES = 16 * 1024 * 1024
-MAX_OLLAMA_RESPONSE_BYTES = 1024 * 1024
+def analyze_image(filename, packet):
+    """Return one line of text for the event's "AI analysis" column."""
+    if _provider() == "ollama":
+        return _analyze_with_ollama(filename, packet)
+    return _fallback_analysis(packet)
+
+
+def warm_up():
+    """Load the model into memory now, so the first event does not wait.
+
+    Called in the background when the gateway starts. Safe to call when
+    Ollama is not running (it just reports that).
+    """
+    if _provider() != "ollama":
+        return
+    try:
+        # A request without a prompt only loads the model.
+        _post({"model": OLLAMA_MODEL, "keep_alive": _keep_alive()}, timeout=300)
+        print(f"Ollama model '{OLLAMA_MODEL}' loaded and kept in memory.")
+    except Exception as error:
+        print(
+            f"Ollama not ready ({type(error).__name__}); photo analysis will "
+            "use sensor summaries until it is. Check: ollama list"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Internals
+# ---------------------------------------------------------------------------
+
+def _provider():
+    return os.getenv("SMARTSEAL_AI_PROVIDER", "ollama").lower()
+
+
+def _keep_alive():
+    try:
+        return int(OLLAMA_KEEP_ALIVE)       # e.g. -1 or 3600 (seconds)
+    except ValueError:
+        return OLLAMA_KEEP_ALIVE            # e.g. "24h"
+
+
+def _analyze_with_ollama(filename, packet):
+    try:
+        payload = {
+            "model": OLLAMA_MODEL,
+            "prompt": PROMPT,
+            "images": [_small_jpeg_base64(filename)],
+            "format": ANSWER_FORMAT,
+            "stream": False,
+            "keep_alive": _keep_alive(),
+            "options": {
+                "num_predict": MAX_ANSWER_TOKENS,
+                "num_ctx": CONTEXT_TOKENS,
+                "temperature": 0,          # same photo -> same answer
+            },
+        }
+        try:
+            result = _post(payload, timeout=OLLAMA_TIMEOUT_SECONDS)
+        except HTTPError as error:
+            if error.code != 400:
+                raise
+            # Ollama older than 0.5 does not understand the fixed answer
+            # format; ask again without it.
+            del payload["format"]
+            result = _post(payload, timeout=OLLAMA_TIMEOUT_SECONDS)
+        return _format_answer(result.get("response", ""), packet)
+    except Exception as error:
+        # urllib errors can include local URLs or paths; keep those out of
+        # the dashboard and print only the error type.
+        print(f"Ollama analysis unavailable ({type(error).__name__}).")
+        return "AI analysis unavailable; sensor evidence: " + _fallback_analysis(packet)
+
+
+def _format_answer(text, packet):
+    try:
+        answer = json.loads(text)
+        label = answer["label"]
+        if label not in LABELS:
+            raise ValueError(label)
+        reason = str(answer.get("reason", "")).strip().rstrip(".")
+        person = " A person is visible." if answer.get("person_visible") is True else ""
+        return f"{label}: {reason}.{person}" if reason else f"{label}.{person}"
+    except (ValueError, KeyError, TypeError):
+        # An older Ollama may ignore the fixed format; keep its words anyway.
+        text = " ".join(str(text).split())
+        if not text:
+            return "AI analysis unavailable; sensor evidence: " + _fallback_analysis(packet)
+        return text[:300]
+
+
+def _small_jpeg_base64(filename):
+    from PIL import Image
+
+    with Image.open(filename) as image:
+        image = image.convert("RGB")
+        image.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
+        buffer = io.BytesIO()
+        image.save(buffer, "JPEG", quality=85)
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
 class _RejectRedirects(HTTPRedirectHandler):
-    """Keep local image analysis from redirecting requests off loopback."""
+    """Never follow a redirect away from the local Ollama server."""
 
     def redirect_request(self, request, file_pointer, code, message, headers, new_url):
         return None
 
 
-def analyze_image(filename, packet):
-    provider = os.getenv("SMARTSEAL_AI_PROVIDER", "ollama").lower()
-    if provider == "ollama":
-        return _analyze_with_ollama(filename, packet)
-    # "none" and unknown provider values use sensor data only. No image or
-    # sensor data is sent to an external AI service.
-    return _fallback_analysis(packet)
-
-
-def _analyze_with_ollama(filename, packet):
+def _checked_url():
+    """Ollama must be on this machine; photos never leave the Pi."""
+    parts = urlsplit(OLLAMA_URL)
+    host = (parts.hostname or "").lower()
+    local = host == "localhost"
     try:
-        with open(filename, "rb") as image_file:
-            image_bytes = image_file.read(MAX_ANALYSIS_IMAGE_BYTES + 1)
-        if len(image_bytes) > MAX_ANALYSIS_IMAGE_BYTES:
-            raise ValueError("Image exceeds the local analysis size limit")
-        encoded_image = base64.b64encode(image_bytes).decode("ascii")
+        local = local or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        pass
+    if parts.scheme not in {"http", "https"} or not local:
+        raise ValueError("OLLAMA_URL must point to this machine (localhost)")
+    return urlunsplit(parts)
 
-        prompt = (
-            "You are inspecting a medical cold-chain security seal called SmartSeal+. "
-            "Analyze the provided event image for visible physical evidence of tampering.\n\n"
-            "Look for:\n"
-            "1. Broken, disconnected, or damaged optical fiber.\n"
-            "2. A missing, detached, or displaced seal component.\n"
-            "3. Visible physical damage to the seal or its enclosure.\n"
-            "4. Anything unusual that could indicate unauthorized access.\n\n"
-            "5. If the image is unclear or does not show enough detail, classify it as INCONCLUSIVE.\n\n"
-            "6. Note if a person is visible, but do not assume their presence alone means tampering.\n\n"
-            "Return a concise assessment with one of these classifications:\n"
-            "- INTACT: No visible physical damage or tampering.\n"
-            "- POSSIBLE DAMAGE: Something suspicious is visible, but not conclusive.\n"
-            "- DAMAGED: Clear visible physical damage or a disconnected component.\n"
-            "- INCONCLUSIVE: The image is unclear or does not show enough detail.\n\n"
-            "Always provide a brief explanation of your classification, referencing only what is actually visible in the image. "
-            "Do not assume tampering occurred just because a sensor was triggered. "
-            "Base the visual assessment only on what is actually visible. "
-            "Do not invent details.\n\n"
-            f"Additional sensor context: "
-            f"Temperature={packet.get('temperature')} C, "
-            f"Tamper={packet.get('tamper')}, "
-            f"Vibration magnitude={round((packet.get('vibration') or 0) * 1000)} mV, "
-            f"Movement type={packet.get('movement_type', 0)}."
-        )
 
-        payload = {
-            "model": os.getenv("OLLAMA_VISION_MODEL", "moondream"),
-            "prompt": prompt,
-            "images": [encoded_image],
-            "stream": False,
-            "options": {"num_predict": 256},
-        }
+def _post(payload, timeout):
+    request = Request(
+        _checked_url(),
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    # Ignore proxy settings so nothing is routed off the Pi.
+    opener = build_opener(ProxyHandler({}), _RejectRedirects)
+    with opener.open(request, timeout=timeout) as response:
+        body = response.read(MAX_RESPONSE_BYTES + 1)
+    if len(body) > MAX_RESPONSE_BYTES:
+        raise ValueError("Ollama response too large")
+    result = json.loads(body.decode("utf-8"))
+    if not isinstance(result, dict):
+        raise ValueError("Ollama returned an invalid response")
+    return result
 
-        ollama_url = os.getenv(
-            "OLLAMA_URL",
-            "http://127.0.0.1:11434/api/generate",
-        )
-        parsed_url = urlsplit(ollama_url)
-        hostname = (parsed_url.hostname or "").lower()
-        is_loopback = hostname == "localhost"
-        if hostname:
-            try:
-                is_loopback = is_loopback or ipaddress.ip_address(hostname).is_loopback
-            except ValueError:
-                pass
-        if parsed_url.scheme not in {"http", "https"} or not is_loopback:
-            raise ValueError("OLLAMA_URL must point to a local loopback address")
-
-        request = Request(
-            ollama_url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-
-        # Ollama is required to be local. Do not let environment proxy
-        # settings route image or sensor data outside the Pi.
-        opener = build_opener(ProxyHandler({}), _RejectRedirects)
-        with opener.open(
-            request, timeout=float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "60"))
-        ) as response:
-            response_bytes = response.read(MAX_OLLAMA_RESPONSE_BYTES + 1)
-        if len(response_bytes) > MAX_OLLAMA_RESPONSE_BYTES:
-            raise ValueError("Ollama response exceeds the configured size limit")
-        result = json.loads(response_bytes.decode("utf-8"))
-
-        if not isinstance(result, dict):
-            raise ValueError("Ollama returned an invalid response")
-
-        analysis = result.get("response", "").strip()
-
-        if not analysis:
-            raise ValueError("Ollama returned an empty response")
-
-        return analysis
-
-    except Exception as error:
-        # Exception strings from urllib can include the configured local URL
-        # or filesystem paths. Keep those details out of the public dashboard.
-        print(f"Ollama analysis unavailable ({type(error).__name__}).")
-        return (
-            "AI analysis unavailable; sensor evidence: "
-            f"{_fallback_analysis(packet)}"
-        )
 
 def _fallback_analysis(packet):
-    # Translate boolean sensor flags into a human-readable local summary.
-    events = []
-    if packet["tamper"]:
-        events.append("possible tampering")
-    if packet["vibration"]:
-        events.append("movement or impact detected")
-    if packet.get("movement_type", 0):
-        events.append(
-            f"accelerometer movement detected (type {packet['movement_type']})"
-        )
-    if packet["temperature"] is not None:
-        if packet["temperature"] > TEMP_HIGH:
-            events.append(f"temperature too high ({packet['temperature']} C)")
-        elif packet["temperature"] < TEMP_LOW:
-            events.append(f"temperature too low ({packet['temperature']} C)")
-    return "; ".join(events) or "sensor alert triggered without a specific tamper or vibration classification"
+    """Sensor-only summary used when image analysis is off or fails."""
+    return "; ".join(alerts_for(packet)).lower() or "no sensor alerts"

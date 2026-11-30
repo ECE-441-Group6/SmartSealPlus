@@ -1,1 +1,0 @@
-"""SmartSeal+ gateway package."""

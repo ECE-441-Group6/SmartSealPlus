@@ -1,1 +1,0 @@
-"""XIAO-specific SmartSeal+ gateway."""

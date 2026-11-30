@@ -20,17 +20,14 @@ venv/
 Gateway/keys.json
 Gateway/.dashboard_secret
 Gateway/simulation/
-XIAOnRF8540/Advertising/secrets.h
-XIAOnRF8540/SmartSeal_Encrypted/secrets.h
-XIAOnRF8540/SmartSeal_Encrypted_Test/secrets.h
-XIAOnRF8540/Encrypted_Test_Transmitter/secrets.h
+# Seal firmware secrets (per-seal AES key and nonce prefix)
+secrets.h
 
 # Generated media and test output
 images/
 camera_test/
 *.jpg
 *.png
-!Dashboard/static/smartseal-cold-chain-guardian.png
 events/
 archives/
 

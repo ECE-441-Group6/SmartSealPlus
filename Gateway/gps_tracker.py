@@ -1,4 +1,8 @@
-"""Read the latest valid GPS fix without blocking BLE packet processing."""
+"""Read the latest GPS position and speed without blocking packet processing.
+
+The receiver sends NMEA sentences: GGA gives the position, RMC gives the
+speed over ground (in knots, converted to mph here).
+"""
 
 import math
 import os
@@ -11,6 +15,7 @@ GPS_PORT = os.getenv("SMARTSEAL_GPS_PORT", "/dev/serial0")
 GPS_BAUD = int(os.getenv("SMARTSEAL_GPS_BAUD", "9600"))
 GPS_FIX_MAX_AGE_SECONDS = 30
 GPS_MAX_LINE_BYTES = 256
+MPH_PER_KNOT = 1.15078
 
 
 def _parse_gga(line):
@@ -49,6 +54,39 @@ def _parse_gga(line):
     return latitude, longitude
 
 
+def _parse_rmc_speed(line):
+    """Speed in mph from a valid RMC sentence, or None."""
+    fields = _checked_fields(line)
+    if fields is None or len(fields) < 8 or not fields[0].endswith("RMC"):
+        return None
+    if fields[2] != "A":            # "A" = valid fix, "V" = no fix
+        return None
+    try:
+        knots = float(fields[7] or "0")
+    except ValueError:
+        return None
+    if not math.isfinite(knots) or not 0 <= knots < 1000:
+        return None
+    return knots * MPH_PER_KNOT
+
+
+def _checked_fields(line):
+    """The comma-separated fields of an NMEA sentence with a valid checksum."""
+    if not line.startswith("$") or "*" not in line:
+        return None
+    body, checksum_text = line[1:].rsplit("*", 1)
+    try:
+        expected = int(checksum_text, 16)
+    except ValueError:
+        return None
+    checksum = 0
+    for char in body:
+        checksum ^= ord(char)
+    if len(checksum_text) != 2 or checksum != expected:
+        return None
+    return body.split(",")
+
+
 def _nmea_coordinate(value, direction):
     if not value or direction not in ("N", "S", "E", "W"):
         return None
@@ -71,6 +109,7 @@ class GPSLocationTracker:
         self._stop = threading.Event()
         self._thread = None
         self._fix = None
+        self._speed = None      # (mph, time.monotonic())
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -91,9 +130,14 @@ class GPSLocationTracker:
     def latest_fix(self):
         with self._lock:
             fix = self._fix
-        if fix is None or time.monotonic() - fix[2] > GPS_FIX_MAX_AGE_SECONDS:
+            speed = self._speed
+        now = time.monotonic()
+        if fix is None or now - fix[2] > GPS_FIX_MAX_AGE_SECONDS:
             return None
-        return {"gps_latitude": fix[0], "gps_longitude": fix[1]}
+        result = {"gps_latitude": fix[0], "gps_longitude": fix[1]}
+        if speed is not None and now - speed[1] <= GPS_FIX_MAX_AGE_SECONDS:
+            result["gps_speed_mph"] = round(speed[0], 1)
+        return result
 
     def _read_loop(self):
         while not self._stop.is_set():
@@ -111,7 +155,39 @@ class GPSLocationTracker:
                         if coordinates is not None:
                             with self._lock:
                                 self._fix = (*coordinates, time.monotonic())
+                        speed = _parse_rmc_speed(line)
+                        if speed is not None:
+                            with self._lock:
+                                self._speed = (speed, time.monotonic())
             except (serial.SerialException, OSError) as error:
                 if not self._stop.is_set():
                     print(f"GPS unavailable on {self.port}: {error}; retrying.")
                     self._stop.wait(10)
+
+
+class SimulatedGPS:
+    """Fake fixes moving from Phoenix, AZ toward Los Angeles, CA (simulation)."""
+
+    START = (33.4484, -112.0740)
+    END = (34.0522, -118.2437)
+    TRIP_SECONDS = 60 * 60   # whole trip in one hour of simulation
+
+    def __init__(self):
+        self._started = time.monotonic()
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def latest_fix(self):
+        progress = min(1.0, (time.monotonic() - self._started) / self.TRIP_SECONDS)
+        latitude = self.START[0] + (self.END[0] - self.START[0]) * progress
+        longitude = self.START[1] + (self.END[1] - self.START[1]) * progress
+        # A gentle wiggle so the route does not look ruler-straight.
+        latitude += 0.05 * math.sin(progress * 12)
+        # Highway speed that drifts a little.
+        speed = 60 + 6 * math.sin(time.monotonic() / 40)
+        return {"gps_latitude": latitude, "gps_longitude": longitude,
+                "gps_speed_mph": round(speed, 1)}

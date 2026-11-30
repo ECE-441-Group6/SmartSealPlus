@@ -1,7 +1,17 @@
-# Runs the web dashboard, likely using Flask. Gets stored/current data and sends it to the webpage.
-#from flask import Flask, render_template
+"""SmartSeal+ web dashboard (Flask, served by Waitress on port 5000).
 
-import csv
+Pages
+    /                    single-page dashboard (home, seal details, archives)
+API
+    /api/state           seals, route, load info and rules for the home page
+    /api/session/start|stop  ask run_smartseal.py to start/stop a session (sign-in)
+    /api/seals/<id>/events   every event for one seal this session
+    /api/stream          Server-Sent Events: "update" whenever the database changes
+    /api/archives[...]   saved sessions (CSV); delete needs sign-in
+    /camera/live.jpg     newest camera frame from the gateway
+    /images/<file>       event photos
+"""
+
 from collections import defaultdict, deque
 import hmac
 import os
@@ -10,12 +20,14 @@ import secrets
 import stat
 import sys
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import sqlite3
 from threading import Lock
 
 from flask import (
     Flask,
+    Response,
     abort,
     jsonify,
     make_response,
@@ -31,14 +43,21 @@ from waitress import serve
 REPOSITORY_PATH = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPOSITORY_PATH))
 
-from Gateway.database import (
-    ARCHIVE_DIRECTORY,
-    apply_retention_policy,
-    get_latest_events,
-    init_database,
-)
-from Gateway.image_storage import IMAGE_FOLDER
+from Gateway import database, rules
+from Gateway.camera_manager import LIVE_FRAME_PATH
+from Gateway.database import ARCHIVE_DIRECTORY, IMAGE_FOLDER, apply_retention_policy, init_database
 from Dashboard.auth import verify_user
+
+# Made-up shipment details for the "Load information" card.
+LOAD_INFO = {
+    "load_id": "LD-20481",
+    "driver_name": "John Doe",
+    "driver_id": "DRV-1042",
+    "truck_id": "TRK-17",
+    "cargo": "Refrigerated vaccines",
+    "start_location": "Phoenix, AZ",
+    "destination": "Los Angeles, CA",
+}
 
 app = Flask(__name__)
 SECRET_FILE = REPOSITORY_PATH / "Gateway" / ".dashboard_secret"
@@ -137,7 +156,7 @@ def add_security_headers(response):
         "Content-Security-Policy",
         "default-src 'self'; base-uri 'self'; object-src 'none'; "
         "frame-ancestors 'none'; form-action 'self'; connect-src 'self'; "
-        "img-src 'self' data: https://unpkg.com https://*.tile.openstreetmap.org; "
+        "img-src 'self' data: https://unpkg.com https://tile.openstreetmap.org https://*.tile.openstreetmap.org; "
         "script-src 'self' https://unpkg.com; "
         "style-src 'self' 'unsafe-inline' https://unpkg.com",
     )
@@ -227,10 +246,10 @@ def require_dashboard_account():
         apply_retention_policy()
         _last_retention_check = now
 
-    protected_endpoints = {"delete_archive", "logout"}
+    protected_endpoints = {"delete_archive", "logout", "start_session", "stop_session"}
     if request.endpoint in protected_endpoints and not session.get("username"):
         if request.path.startswith("/api/"):
-            return jsonify({"error": "Sign in to manage archives"}), 401
+            return jsonify({"error": "Sign in first"}), 401
         return redirect(url_for("login"))
 
     if request.method not in {"GET", "HEAD", "OPTIONS"}:
@@ -279,79 +298,174 @@ def logout():
     return redirect(url_for("login"))
 
 
-@app.route("/")
-def home():
-    # Render the initial page with the latest events already loaded.
-    events = get_latest_events()
-
-    response = make_response(
-        render_template("index.html", events=events)
-    )
-    response.headers["Cache-Control"] = "no-store"
-    return response
-
-
-@app.route("/api/events")
-def events_api():
-    # Provide the same event data as JSON for JavaScript refreshes.
-    response = jsonify(get_latest_events())
+def _no_store(response):
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     return response
 
-#passes back list of valid archive file names
+
+def _seconds_since(timestamp):
+    try:
+        then = datetime.fromisoformat(timestamp)
+    except (TypeError, ValueError):
+        return None
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - then).total_seconds()
+
+
+@app.route("/")
+def home():
+    return _no_store(make_response(render_template("index.html")))
+
+
+@app.route("/api/state")
+def state_api():
+    seals = database.get_seal_summaries()
+    for seal in seals:
+        age = _seconds_since(seal["latest"]["timestamp"])
+        seal["online"] = age is not None and age <= rules.SEAL_OFFLINE_SECONDS
+    track = database.get_gps_track()
+    return _no_store(jsonify({
+        "server_time": database.now_utc(),
+        "session_start": database.get_session_start(),
+        "rules": {
+            "temp_low_f": rules.TEMP_LOW_F,
+            "temp_high_f": rules.TEMP_HIGH_F,
+            "seal_offline_seconds": rules.SEAL_OFFLINE_SECONDS,
+            "movement_jolt_mg": rules.MOVEMENT_JOLT_MG,
+        },
+        "seals": seals,
+        "gps_track": track,
+        "load": LOAD_INFO,
+        "gateway": database.get_gateway_status(),
+        "signed_in": bool(session.get("username")),
+    }))
+
+
+@app.route("/api/session/start", methods=["POST"])
+def start_session():
+    """Ask run_smartseal.py to start a gateway session (signed-in users)."""
+    database.request_gateway("start")
+    return jsonify({"requested": "start"})
+
+
+@app.route("/api/session/stop", methods=["POST"])
+def stop_session():
+    """Ask run_smartseal.py to stop and archive the session (signed-in users)."""
+    database.request_gateway("stop")
+    return jsonify({"requested": "stop"})
+
+
+@app.route("/api/seals/<int:seal_id>/events")
+def seal_events_api(seal_id):
+    return _no_store(jsonify(database.get_seal_events(seal_id)))
+
+
+@app.route("/api/stream")
+def stream_api():
+    """Tell the browser the moment the gateway writes anything.
+
+    SQLite's data_version changes whenever another connection commits, so
+    checking it 4 times a second is cheap. The stream ends after 5 minutes
+    and the browser reconnects, so a closed tab never holds a thread for long.
+    """
+    def generate():
+        conn = sqlite3.connect(database.DB_NAME)
+        last_version = None
+        last_sent = time.monotonic()
+        stop_at = last_sent + 300
+        try:
+            yield "retry: 1000\n\n"
+            while time.monotonic() < stop_at:
+                version = conn.execute("PRAGMA data_version").fetchone()[0]
+                now = time.monotonic()
+                if version != last_version:
+                    last_version = version
+                    last_sent = now
+                    yield "event: update\ndata: {}\n\n"
+                elif now - last_sent >= 10:
+                    last_sent = now
+                    yield ": keep-alive\n\n"
+                time.sleep(0.25)
+        finally:
+            conn.close()
+
+    response = Response(generate(), mimetype="text/event-stream")
+    response.headers["X-Accel-Buffering"] = "no"
+    return _no_store(response)
+
+
+@app.route("/camera/live.jpg")
+def camera_frame():
+    try:
+        frame = LIVE_FRAME_PATH.read_bytes()
+    except OSError:
+        return _no_store(make_response(("Camera feed unavailable", 404)))
+    return _no_store(Response(frame, mimetype="image/jpeg"))
+
+
+CAMERA_STREAM_MAX_SECONDS = 600   # the page reconnects before this
+CAMERA_STREAM_MAX_FPS = 30
+
+
+@app.route("/camera/stream")
+def camera_stream():
+    """Live camera as MJPEG: one long response, a new JPEG part per frame.
+
+    The browser shows it in a plain <img>. A frame is sent whenever the
+    gateway saves a new one; the last frame is re-sent every 2 s so a closed
+    tab is noticed (the write fails) and its thread is freed.
+    """
+    if not LIVE_FRAME_PATH.is_file():
+        return _no_store(make_response(("Camera feed unavailable", 404)))
+
+    def generate():
+        last_change = None
+        last_sent = 0.0
+        stop_at = time.monotonic() + CAMERA_STREAM_MAX_SECONDS
+        while time.monotonic() < stop_at:
+            try:
+                change = LIVE_FRAME_PATH.stat().st_mtime_ns
+                now = time.monotonic()
+                if change != last_change or now - last_sent >= 2:
+                    frame = LIVE_FRAME_PATH.read_bytes()
+                    last_change, last_sent = change, now
+                    yield (
+                        b"--frame\r\nContent-Type: image/jpeg\r\n"
+                        b"Content-Length: " + str(len(frame)).encode() + b"\r\n\r\n"
+                        + frame + b"\r\n"
+                    )
+                    time.sleep(1.0 / CAMERA_STREAM_MAX_FPS)
+                else:
+                    time.sleep(0.01)
+            except OSError:
+                # Frame being replaced (Windows) or gateway restarting.
+                time.sleep(0.02)
+
+    response = Response(generate(), mimetype="multipart/x-mixed-replace; boundary=frame")
+    response.headers["X-Accel-Buffering"] = "no"
+    return _no_store(response)
+
+
 @app.route("/api/archives")
 def archives_api():
-    if not ARCHIVE_DIRECTORY.is_dir():
-        response = jsonify([])
-        response.headers["Cache-Control"] = (
-            "no-store, no-cache, must-revalidate, max-age=0"
-        )
-        return response
-
     archives = sorted(
         (
             path.name
-            for path in ARCHIVE_DIRECTORY.iterdir()
+            for path in ARCHIVE_DIRECTORY.glob("*.csv")
             if ARCHIVE_FILENAME.fullmatch(path.name) and path.is_file()
         ),
         reverse=True,
-    )
-    response = jsonify(archives)
-    response.headers["Cache-Control"] = (
-        "no-store, no-cache, must-revalidate, max-age=0"
-    )
-    return response
+    ) if ARCHIVE_DIRECTORY.is_dir() else []
+    return _no_store(jsonify(archives))
 
-#passes csv headers to front end, assumes csv has these headers only (check csv header and info creation)
+
 @app.route("/api/archives/<filename>")
 def archive_events_api(filename):
     path = _archive_path(filename)
     if path is None:
         return jsonify({"error": "Archive not found"}), 404
-
-    with path.open(newline="", encoding="utf-8") as archive_file:
-        rows = []
-        for event in csv.DictReader(archive_file):
-            rows.append([
-                int(event["id"]) if event.get("id") else None,
-                event.get("timestamp"),
-                int(event["seal_id"]) if event.get("seal_id") else None,
-                int(event["event_sequence"]) if event.get("event_sequence") else None,
-                float(event["temperature"]) if event.get("temperature") else None,
-                int(event["tamper"]) if event.get("tamper") else 0,
-                float(event["vibration"]) if event.get("vibration") else None,
-                int(event["movement_type"]) if event.get("movement_type") else 0,
-                event.get("image_path") or None,
-                event.get("ai_analysis") or None,
-                float(event["gps_latitude"])
-                if event.get("gps_latitude") not in (None, "") else None,
-                float(event["gps_longitude"])
-                if event.get("gps_longitude") not in (None, "") else None,
-            ])
-
-    response = jsonify(rows)
-    response.headers["Cache-Control"] = "no-store"
-    return response
+    return _no_store(jsonify(database.read_archive(path)))
 
 
 @app.route("/api/archives/<filename>", methods=["DELETE"])
@@ -364,9 +478,7 @@ def delete_archive(filename):
         path.unlink()
         # Preserve pictures still referenced by live events or other archives;
         # remove orphaned evidence as part of deleting the selected archive.
-        from Gateway.database import _delete_unreferenced_images
-
-        _delete_unreferenced_images()
+        database._delete_unreferenced_images()
     except OSError:
         app.logger.exception("Could not delete archive %s", filename)
         return jsonify({"error": "Could not delete the selected archive."}), 500
@@ -383,19 +495,39 @@ def images(filename):
     return response
 
 
-if __name__ == "__main__":
+def main():
+    host = os.getenv(
+        "SMARTSEAL_DASHBOARD_HOST",
+        "0.0.0.0" if os.name == "posix" else "127.0.0.1",
+    )
+    port = int(os.getenv("SMARTSEAL_DASHBOARD_PORT", "5000"))
+    try:
+        _serve(host, port)
+    except OSError as error:
+        print(
+            f"Dashboard cannot start on {host}:{port}: {error}\n"
+            f"Something else is already using port {port}. Usually this is the "
+            "SmartSeal boot service, which already runs the dashboard and "
+            "gateway. Check with:  systemctl status smartseal.service\n"
+            "Either use that running copy, or stop it first with:  "
+            "sudo systemctl stop smartseal.service\n"
+            "(or pick another port with SMARTSEAL_DASHBOARD_PORT).",
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from None
+
+
+def _serve(host, port):
     # Use a production WSGI server for LAN access instead of Flask's
     # development server. Bound resources to limit the effect of slow or
     # oversized client requests on the Pi.
     serve(
         app,
-        host=os.getenv(
-            "SMARTSEAL_DASHBOARD_HOST",
-            "0.0.0.0" if os.name == "posix" else "127.0.0.1",
-        ),
-        port=int(os.getenv("SMARTSEAL_DASHBOARD_PORT", "5000")),
-        # Keep concurrent application work small for the Pi's memory and CPU.
-        threads=4,
+        host=host,
+        port=port,
+        # Each open home page holds two threads (live updates + camera
+        # stream), so this allows about ten viewers at once.
+        threads=24,
         # Reject excess connections and close clients that stay idle too long.
         connection_limit=64,
         channel_timeout=30,
@@ -405,3 +537,7 @@ if __name__ == "__main__":
         # Do not let untrusted proxy headers alter request metadata.
         clear_untrusted_proxy_headers=True,
     )
+
+
+if __name__ == "__main__":
+    main()

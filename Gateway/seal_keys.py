@@ -31,6 +31,13 @@ def load_seal_keys(key_path=None):
     """
     # Load secrets from the ignored local file, never from the example template.
     key_path = Path(key_path) if key_path else Path(__file__).with_name("keys.json")
+    if not key_path.is_file():
+        raise RuntimeError(
+            f"{key_path} does not exist. Create it with each seal's AES key and "
+            "nonce prefix (see 'Configure seal keys' in README.md), then run "
+            f"chmod 600 {key_path}. To try the system without seals, set "
+            "SMARTSEAL_SIMULATION=1."
+        )
     try:
         if os.name == "posix" and stat.S_IMODE(key_path.stat().st_mode) & 0o077:
             raise RuntimeError(

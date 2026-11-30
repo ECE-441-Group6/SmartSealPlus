@@ -1,252 +1,171 @@
-"""SmartSeal+ gateway with validation, idempotent storage, and delivery ACKs."""
+"""SmartSeal+ gateway: receive seal packets, store them, take event photos.
 
-import csv
+Run from the repository root:  python -m Gateway.gateway_main
+
+    BLE scanner thread ──packet──▶ handle_packet()
+                                      ├─ add GPS position
+                                      ├─ database.accept_event()  (event number,
+                                      │                            replay check)
+                                      └─ queue a photo if vibration/movement
+    photo worker thread ──▶ camera photo + image analysis ──▶ database
+    camera thread       ──▶ live frame for the dashboard
+    every 10 s          ──▶ GPS position saved to the route
+"""
+
 import os
-import sqlite3
+import signal
+import sys
 import threading
 import time
 
-if __package__:
-    from .ble_scanner import scan_ble
-    from .packet_parser import parse_packet
-    from .database import (
-        archive_events,
-        clear_event_history_all,
-        get_stale_seals,
-        init_database,
-        accept_event,
-        update_event_artifacts,
-        recover_artifact_jobs,
-        claim_artifact_job,
-        save_artifact_image,
-        retry_artifact_job,
-        complete_artifact_job,
-    )
-    from .alert_manager import TEMP_HIGH, TEMP_LOW, process_alerts
-    from .ai_analyzer import analyze_image
-    from .camera_manager import capture_image
-    from .image_storage import image_path
-    from .gps_tracker import GPSLocationTracker
-else:
-    from ble_scanner import scan_ble
-    from packet_parser import parse_packet
-    from database import (
-        archive_events,
-        clear_event_history_all,
-        get_stale_seals,
-        init_database,
-        accept_event,
-        update_event_artifacts,
-        recover_artifact_jobs,
-        claim_artifact_job,
-        save_artifact_image,
-        retry_artifact_job,
-        complete_artifact_job,
-    )
-    from alert_manager import TEMP_HIGH, TEMP_LOW, process_alerts
-    from ai_analyzer import analyze_image
-    from camera_manager import capture_image
-    from image_storage import image_path
-    from gps_tracker import GPSLocationTracker
+from . import database
+from .ai_analyzer import analyze_image, warm_up
+from .ble_scanner import create_scanner
+from .camera_manager import CameraService
+from .gps_tracker import GPSLocationTracker, SimulatedGPS
+from .rules import GPS_TRACK_INTERVAL_SECONDS, PHOTO_COOLDOWN_SECONDS, alerts_for, is_detection
+
+SIMULATION_MODE = os.getenv("SMARTSEAL_SIMULATION", "0") == "1"
 
 
-def _artifact_worker(stop_event):
-    """Process durable image jobs without blocking BLE scanning."""
-    while True:
-        if stop_event.is_set():
-            return
-        job = None
+class Gateway:
+    def __init__(self, scanner, gps, camera):
+        self.scanner = scanner
+        self.gps = gps
+        self.camera = camera
+        self._last_photo = {}          # seal_id -> time.monotonic() of last photo
+        self._last_track_point = 0.0
+        self._stop = threading.Event()
+        self._photo_thread = threading.Thread(
+            target=self._photo_worker, name="smartseal-photos", daemon=True
+        )
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def run(self):
+        database.init_database()
+        database.recover_artifact_jobs()
+        previous = database.start_new_session()
+        if previous:
+            print(f"Previous session archived: {previous}")
+        print("SmartSeal+ gateway started; new session.")
+
+        self.gps.start()
+        self.camera.start()
+        self.scanner.start()
+        self._photo_thread.start()
+        # Load the vision model now, in the background, so the first event's
+        # photo analysis does not wait for it.
+        threading.Thread(target=warm_up, name="smartseal-ai-warmup", daemon=True).start()
         try:
-            job = claim_artifact_job()
-            if job is None:
-                stop_event.wait(1)
-                continue
+            while True:
+                packet = self.scanner.get(timeout=1.0)
+                if packet is not None:
+                    self.handle_packet(packet)
+                self._save_track_point()
+        except KeyboardInterrupt:
+            print("\nStopping gateway...")
+        finally:
+            self.shutdown()
 
-            job_id, packet, image_filename = job
-            if not image_filename or not image_path(image_filename).is_file():
-                image_filename = capture_image(packet)
-                save_artifact_image(job_id, image_filename)
+    def shutdown(self):
+        self._stop.set()
+        self.scanner.stop()
+        self.camera.stop()
+        self.gps.stop()
+        if self._photo_thread.is_alive():
+            self._photo_thread.join()
+        archive = database.end_session()
+        database.set_gateway_archive(archive)     # shown on the dashboard
+        print(f"Session archived: {archive}" if archive else "No events to archive.")
 
-            if image_filename and image_path(image_filename).is_file():
-                ai_analysis = analyze_image(str(image_path(image_filename)), packet)
-            else:
-                ai_analysis = "Alert detected; image unavailable."
+    # -- packets -----------------------------------------------------------
 
-            complete_artifact_job(job_id, packet, image_filename, ai_analysis)
-            print(
-                f"Background image analysis complete: seal={packet['seal_id']} "
-                f"seq={packet['event_sequence']} — {ai_analysis}"
-            )
+    def handle_packet(self, reading):
+        reading.update(self.gps.latest_fix() or {})
+
+        want_photo = is_detection(reading) and self._photo_allowed(reading["seal_id"])
+        try:
+            event = database.accept_event(reading, queue_photo=want_photo)
         except Exception as error:
-            print(f"Background image processing error: {error}")
-            if job is not None:
-                try:
-                    retry_artifact_job(job[0])
-                except Exception as retry_error:
-                    print(f"Could not preserve image-analysis job: {retry_error}")
-            stop_event.wait(5)
+            print(f"Could not store packet from seal {reading['seal_id']}: {error}")
+            return
+        if event is None:
+            print(f"Old or replayed packet ignored: seal {reading['seal_id']} seq {reading['sequence']}")
+            return
+        if event["photo_queued"]:
+            self._last_photo[event["seal_id"]] = time.monotonic()
 
+        alerts = alerts_for(event)
+        print(
+            f"Seal {event['seal_id']} event #{event['event_number']}: "
+            f"{event['temperature_f']} F, vib {event['vibration_mv']} mV"
+            f"{' DETECTED' if event['vibration_detected'] else ''}, "
+            f"jolt {event['jolt_mg']} mg, "
+            f"X/Y/Z {event['accel_x_mg']}/{event['accel_y_mg']}/{event['accel_z_mg']} mg"
+            + (f"  ALERTS: {', '.join(alerts)}" if alerts else "")
+        )
 
-def run_gateway(interval=5, scanner=scan_ble):
-    simulation_mode = os.getenv("SMARTSEAL_SIMULATION", "0") == "1"
-    init_database()
-    recover_artifact_jobs()
-    gps_tracker = None
-    if os.getenv("SMARTSEAL_SIMULATION", "0") != "1":
-        gps_tracker = GPSLocationTracker()
-        gps_tracker.start()
+    def _photo_allowed(self, seal_id):
+        last = self._last_photo.get(seal_id)
+        return last is None or time.monotonic() - last >= PHOTO_COOLDOWN_SECONDS
 
-    # Recover readings left in the live table if the previous gateway process
-    # was terminated before its shutdown handler could archive them. Archive
-    # must succeed before clearing the table or accepting this session's data.
-    try:
-        previous_archive = archive_events()
-    except (OSError, sqlite3.Error, csv.Error) as error:
-        raise RuntimeError(
-            "Could not archive the previous gateway session; refusing to "
-            "clear its dashboard events."
-        ) from error
-    if previous_archive is not None:
-        print(f"Previous gateway event archive saved: {previous_archive}")
+    def _save_track_point(self):
+        now = time.monotonic()
+        if now - self._last_track_point < GPS_TRACK_INTERVAL_SECONDS:
+            return
+        self._last_track_point = now
+        fix = self.gps.latest_fix()
+        if fix:
+            database.record_gps_point(
+                fix["gps_latitude"], fix["gps_longitude"], fix.get("gps_speed_mph")
+            )
 
-    clear_event_history_all()
-    print("SmartSeal+ gateway started.")
-    print("Previous session archived; starting with an empty live dashboard.")
-    last_stale_check = 0.0
-    artifact_stop = threading.Event()
-    artifact_thread = threading.Thread(
-        target=_artifact_worker,
-        args=(artifact_stop,),
-        name="smartseal-image-worker",
-        daemon=True,
-    )
-    artifact_thread.start()
+    # -- photos ------------------------------------------------------------
 
-    try:
-        while True:
+    def _photo_worker(self):
+        """Take queued photos and analyse them without blocking packets."""
+        while not self._stop.is_set():
+            job = None
             try:
-                scan_result = scanner()
-                if scan_result is None:
-                    print("No sensor packet received; retrying BLE scan.")
-                    # A real scanner has already spent its scan window waiting.
-                    # Keep a brief backoff for adapter errors, but don't add the
-                    # simulation interval after every empty BLE scan.
-                    time.sleep(interval if simulation_mode else 0.25)
+                job = database.claim_artifact_job()
+                if job is None:
+                    self._stop.wait(0.5)
                     continue
-
-                raw_packets = (
-                    scan_result
-                    if isinstance(scan_result, (list, tuple))
-                    else [scan_result]
-                )
-                for raw_packet in raw_packets:
-                    try:
-                        packet = parse_packet(raw_packet)
-                        if packet is None:
-                            print("Invalid sensor packet. Skipping...")
-                            continue
-
-                        # Stamp each seal event with the most recent fresh fix
-                        # from the gateway's GPS receiver, if one is available.
-                        if gps_tracker is not None:
-                            packet.update(gps_tracker.latest_fix() or {})
-
-                        capture_triggered = (
-                            packet["tamper"]
-                            or packet["vibration"]
-                            or packet["movement_type"] != 0
-                        )
-                        if not accept_event(packet, artifact_required=capture_triggered):
-                            print(
-                                "Stale or duplicate packet ignored: "
-                                f"seal={packet['seal_id']} "
-                                f"seq={packet['event_sequence']}"
-                            )
-                            continue
-                        # The database may accept the event but skip the image
-                        # job when its bounded persistent queue is full.
-                        artifact_queued = packet.pop(
-                            "_artifact_queued", capture_triggered
-                        )
-
-                        now = time.monotonic()
-                        if now - last_stale_check >= max(interval, 5):
-                            for seal_id, last_seen in get_stale_seals(
-                                max(interval * 3, 15)
-                            ):
-                                print(
-                                    f"WARNING: seal {seal_id} stopped reporting; "
-                                    f"last seen {last_seen}"
-                                )
-                            last_stale_check = now
-
-                        print(
-                            f"Event recorded: seal={packet['seal_id']} "
-                            f"seq={packet['event_sequence']}"
-                        )
-                        alerts = process_alerts(packet)
-                        temperature_out_of_range = (
-                            packet["temperature"] is not None
-                            and (
-                                packet["temperature"] < TEMP_LOW
-                                or packet["temperature"] > TEMP_HIGH
-                            )
-                        )
-                        ai_analysis = (
-                            "Temperature out of bounds; image capture skipped."
-                            if temperature_out_of_range and not capture_triggered
-                            else "No issues detected."
-                        )
-                        if capture_triggered:
-                            ai_analysis = (
-                                "Image analysis queued."
-                                if artifact_queued
-                                else "Image analysis skipped; persistent queue is full."
-                            )
-                            if not artifact_queued:
-                                update_event_artifacts(packet, None, ai_analysis)
-                        else:
-                            update_event_artifacts(packet, None, ai_analysis)
-
-                        print("\nPacket Received")
-                        print(packet)
-                        for alert in alerts:
-                            print("ALERT:", alert)
-                        print("Analysis:", ai_analysis)
-                    except Exception as error:
-                        print(f"Packet processing error: {error}")
-                # The real BLE scanner blocks for SCAN_TIMEOUT. Sleeping again
-                # here left a five-second blind period after each five-second
-                # scan and caused the gateway to miss seal sequence updates.
-                # Simulation scanners return immediately, so preserve their
-                # configured pacing to avoid generating synthetic events in a
-                # tight loop.
-                if simulation_mode:
-                    time.sleep(interval)
+                job_id, event, image_filename = job
+                if not image_filename or not (database.IMAGE_FOLDER / image_filename).is_file():
+                    image_filename = self.camera.capture_photo(event)
+                    database.save_artifact_image(job_id, image_filename)
+                analysis = analyze_image(str(database.IMAGE_FOLDER / image_filename), event)
+                database.complete_artifact_job(job_id, event, image_filename, analysis)
+                print(f"Photo saved for seal {event['seal_id']} event #{event['event_number']}: {analysis}")
             except Exception as error:
-                print(f"Gateway processing error: {error}")
-                time.sleep(interval if simulation_mode else 0.5)
-    except KeyboardInterrupt:
-        print("\nSmartSeal+ gateway stopped.")
-    finally:
-        if gps_tracker is not None:
-            gps_tracker.stop()
-        # Let an in-progress job finish. Unprocessed durable jobs will resume
-        # the next time the gateway starts.
-        artifact_stop.set()
-        artifact_thread.join()
-        try:
-            archive_path = archive_events()
-            if archive_path is not None:
-                print(f"Gateway event archive saved: {archive_path}")
-            else:
-                print("No gateway events to archive.")
-            # A successful archive lets the next run start with a clean live
-            # dashboard without archiving the same session a second time.
-            clear_event_history_all()
-        except (OSError, sqlite3.Error, csv.Error) as error:
-            print(f"ERROR: Could not archive gateway events: {error}")
+                print(f"Photo/analysis error: {error}")
+                if job is not None:
+                    database.retry_artifact_job(job[0])
+                self._stop.wait(5)
+
+
+def _stop_on_signal(_signum, _frame):
+    # Stop requests (SIGTERM from systemd or run_smartseal.py, Ctrl+Break on
+    # Windows) shut down the same way as Ctrl+C, so the session is archived.
+    raise KeyboardInterrupt
+
+
+def main():
+    for name in ("SIGTERM", "SIGBREAK"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), _stop_on_signal)
+    try:
+        scanner = create_scanner()   # loads Gateway/keys.json
+    except RuntimeError as error:
+        print(f"Gateway cannot start: {error}", file=sys.stderr)
+        database.init_database()
+        database.set_gateway_message(f"Gateway cannot start: {error}")
+        raise SystemExit(1) from None
+    gps = SimulatedGPS() if SIMULATION_MODE else GPSLocationTracker()
+    Gateway(scanner, gps, CameraService()).run()
 
 
 if __name__ == "__main__":
-    run_gateway()
+    main()

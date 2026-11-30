@@ -1,408 +1,322 @@
 # SmartSeal+
 
-SmartSeal+ monitors a shipment seal using a Seeed XIAO nRF52840 Sense. The
-seal samples temperature, vibration, and movement, then broadcasts an
-authenticated, encrypted BLE manufacturer advertisement. A Python gateway
-receives the advertisement, records events in SQLite, and serves a Flask
-dashboard.
+SmartSeal+ is a tamper-detection system for shipments. Each **seal** (a Seeed
+XIAO nRF52840 Sense) measures temperature, vibration and acceleration and
+broadcasts an encrypted BLE packet. A **Raspberry Pi gateway** hears those
+packets, stores them in a local SQLite database, takes a photo when a seal
+detects vibration or movement, and serves a **web dashboard** on the local
+network.
 
-This guide covers the encrypted seal firmware in
-`XIAOnRF8540/SmartSeal_Encrypted/` and its BLE advertising gateway. The
-advertising gateway supports seal IDs `1` through `255`, with a separate AES
-key and nonce prefix configured for each seal.
+This repository holds the gateway and dashboard. The seal firmware is kept
+separately (`SmartSeal_Encrypted`).
 
-## System overview
+## How it fits together
 
 ```text
-XIAO nRF52840 Sense
-  └─ AES-128-CCM BLE manufacturer advertisement (company ID 0x5353)
-       └─ Gateway/XIAO/ble_scanner.py
-            └─ Gateway/gateway_main.py → SQLite → Flask dashboard
+ Seal (XIAO nRF52840)                 Raspberry Pi
+ ─────────────────────                ──────────────────────────────────────────────
+ packet.cpp buildPacket()  ──BLE──▶   Gateway/ble_scanner.py   listens all the time
+   every 2 s, and right away           Gateway/seal_packet.py   decrypts + decodes
+   when vibration/movement starts      Gateway/gateway_main.py  stores each packet now,
+                                                                queues photos
+                                       Gateway/database.py  ──▶ Gateway/smartseal.db
+                                       Gateway/camera_manager.py  live frame + photos
+                                       Gateway/gps_tracker.py     route points + speed
+                                                    │
+                                       Dashboard/dashboard.py ◀─┘ pushes updates to
+                                       the browser the moment the database changes
 ```
 
-The advertisement encrypts the sensor data and authenticates the packet
-header. The seal ID and sequence number remain visible. Encryption does not
-hide the seal's presence or prevent radio jamming.
+`run_smartseal.py` keeps the dashboard running and starts or stops the gateway
+session (push button or dashboard);
+`install_smartseal_service.sh` makes the Pi start them at boot.
 
-## Requirements
+## Folder layout
 
-Seal hardware:
+```text
+run_smartseal.py              Main entry point: dashboard always on; gateway session started/stopped
+                              by the GPIO 2 push button or the dashboard
+install_smartseal_service.sh  Installs run_smartseal.py as a boot-time systemd service
+requirements.txt              Python dependencies
 
-- Seeed XIAO nRF52840 Sense
-- Arduino IDE and the Seeed nRF52 board support package
-- The board package's Adafruit Bluefruit and Nordic CryptoCell support
-- Thermistor connected to A0, vibration sensor to A2, record button to D6,
-  buzzer to D3, and ADXL345 accelerometer on I2C
+Gateway/
+  gateway_main.py      Main loop: packet → database → photo job; GPS route points
+  seal_packet.py       THE packet format: decode_fields() is the one place to edit
+  ble_scanner.py       Continuous BLE listening (and the simulator)
+  seal_keys.py         Loads per-seal keys from Gateway/keys.json
+  rules.py             Temperature range, movement threshold, offline timeout, photo cooldown
+  database.py          SQLite tables, sessions, archives, retention
+  camera_manager.py    Owns the Pi camera: live frame for the dashboard + event photos
+  gps_tracker.py       Reads the Pi's GPS position and speed (or a fake route in simulation)
+  ai_analyzer.py       Photo analysis on the Pi with Ollama (or none)
 
-Sensorless test seal:
+Dashboard/
+  dashboard.py         Flask server and JSON/stream API
+  auth.py              Password hashing and sign-in checks
+  manage_accounts.py   Command-line tool to add dashboard accounts
+  templates/, static/  Page, script and styles
 
-- A spare XIAO nRF52840; the Sense model is not required
-- No sensors, buttons, jumper wires, or other components are connected
-- Arduino IDE and the same Seeed nRF52 board support package used for the seal
+tests/                 Automated tests (python -m unittest)
+tests/manual/          Hardware check scripts to run by hand on the Pi
+```
 
-Gateway and dashboard:
+Created at runtime (not in version control): `Gateway/keys.json`,
+`Gateway/smartseal.db`, `Gateway/.dashboard_secret`, `Gateway/images/`,
+`Gateway/archives/`, and `Gateway/simulation/` (plus `/dev/shm/smartseal/` for the live frame).
 
-- Python 3.10 or later
-- BLE adapter supported by Bleak
-- Dependencies in `requirements.txt`: Flask, Pillow, Bleak, and Cryptography
-- Adafruit Ultimate GPS Breakout v3 connected to the Pi's UART (optional for
-  GPS event locations; `pyserial` is installed from `requirements.txt`)
-- Raspberry Pi camera for real photographs (optional; Pillow generates a
-  simulated image when camera hardware is unavailable)
-- Ollama running locally on the Raspberry Pi for local image analysis
-  (optional)
+## The packet (protocol version 8)
 
-On Raspberry Pi OS, install the system packages:
+Defined once on each side: `buildPacket()` in the firmware's `packet.cpp`
+and `decode_fields()` in `Gateway/seal_packet.py`. To change a field, edit
+both and bump `PROTOCOL_VERSION` on both sides.
+
+BLE manufacturer data = company ID `0x5353` + 23 bytes (30 of the 31
+advertisement bytes with the BLE flags):
+
+| Bytes | Contents |
+|---|---|
+| 0 | Magic `0xA5` |
+| 1 | Protocol version `8` |
+| 2 | Seal ID (1–255) |
+| 3–6 | Sequence number, uint32 little-endian |
+| 7–14 | Encrypted sensor fields (below) |
+| 15–22 | AES-CCM authentication tag |
+
+Encrypted sensor fields:
+
+| Bytes | Field |
+|---|---|
+| 0–1 | Temperature, °F × 10, int16 (−32768 = seal still warming up) |
+| 2–3 | Vibration, uint16: top bit = vibration detected (decided by the seal), other 15 bits = vibration RMS in mV |
+| 4 | Strongest jolt since the last packet, units of 16 mg (0–4080 mg) |
+| 5, 6, 7 | Orientation X, Y, Z: which way gravity points, units of 1/64 g (~16 mg), int8. Flat, face up ≈ 0, 0, +1 g |
+
+The nonce is the seal's 9-byte prefix + the 4 sequence bytes; bytes 0–6 are
+authenticated. The gateway rejects other versions, bad tags, unknown seals,
+and any sequence number not newer than the last one accepted for that seal.
+
+## Rules (all in `Gateway/rules.py`)
+
+| Setting | Value | Meaning |
+|---|---|---|
+| `TEMP_LOW_F` / `TEMP_HIGH_F` | 36 / 46 °F | Allowed temperature range |
+| `SEAL_OFFLINE_SECONDS` | 15 | Card grays out after this long without a packet |
+| `MOVEMENT_JOLT_MG` | 100 mg | A jolt this big counts as movement |
+| `PHOTO_COOLDOWN_SECONDS` | 10 | At most one photo per seal in this time |
+| `GPS_TRACK_INTERVAL_SECONDS` | 5 | How often the GPS position and speed are saved |
+
+The dashboard reads these from the gateway, so they are set in one place.
+
+## Movement and acceleration
+
+**On the seal** (`accelerometer.cpp`): it learns its usual resting direction
+and the usual road vibration (3 s after power-up, then continuously).
+A **jolt** is how far the acceleration, averaged over ~50 ms to cancel road
+vibration, moves from its usual value; a single sharp impact counts at full
+strength. Each packet carries the strongest jolt since the last one and the
+X/Y/Z orientation. A push, pickup or slide (over 100 mg for 30 ms), an impact
+(one reading over 300 mg) or a tilt (more than 15° for 3 s) also makes the
+seal send a packet immediately. Settings are at the top of `accelerometer.cpp`.
+
+**On the gateway**:
+- A jolt of at least `MOVEMENT_JOLT_MG` (100 mg) is **movement**. That decides
+  "Movement detected" on the dashboard, the alerts and the photo.
+- **Speed** comes from the GPS receiver (its RMC sentence) and is shown at
+  the top of the Route card. It is not calculated from the accelerometer:
+  adding up acceleration over time drifts too quickly to be useful.
+
+Hard braking, or letting off the brake quickly, can show as a jolt over the
+threshold: to the seal it feels like a push.
+
+## Sessions and event numbers
+
+Each start of the gateway is a new session. At startup it saves the previous
+session's events to a CSV in `Gateway/archives/`, then clears the seal list,
+events and route. Event numbers count 0, 1, 2 … per seal and restart every
+session. (The seal's own sequence number never restarts; the encryption
+depends on it never repeating.) During a session a seal that stops sending is
+grayed out as offline but never removed.
+
+## Dashboard
+
+- **Home:** a card for every seal heard this session (temperature with
+  in-range status, vibration in mV with detected / not detected, accelerometer
+  jolt and movement, online/offline), a load information card (made-up
+  load, driver and route details in `LOAD_INFO` in `Dashboard/dashboard.py`,
+  plus the live GPS position and clock), the session's route on a map with the current GPS speed above it, and the
+  live camera feed.
+- **More details** on a seal card: graphs of temperature, vibration and
+  accelerometer jolts, an orientation card (a 3D box tilted the way
+  the seal sits, with X/Y/Z bars), and every event this session with its photo
+  and analysis.
+- **Archives:** earlier sessions; sign in to delete one.
+
+The page updates the moment the gateway stores a packet. Map tiles need
+internet access.
+
+### Live camera
+
+The gateway owns the Pi camera and runs it continuously at 1280×720,
+15 frames a second (`CAMERA_FPS` / `FRAME_SIZE` in `Gateway/camera_manager.py`).
+It uses the Pi's hardware JPEG encoder (Pi 4 and earlier) or software JPEG
+(Pi 5). Each frame is kept in RAM (`/dev/shm/smartseal/camera.jpg`), so the
+SD card is not written for every frame. The dashboard sends the frames to the
+browser as one continuous MJPEG stream (`/camera/stream`), which the page
+shows in an ordinary image. Event photos are taken from the same stream.
+
+Each viewer receives every frame (roughly 1–2 MB/s at 1280×720, 15 fps). If
+several people watch over weak Wi-Fi, lower `FRAME_SIZE` or `CAMERA_FPS`.
+
+## Install
+
+On Raspberry Pi OS:
 
 ```bash
 sudo apt update
-sudo apt install python3-bleak python3-flask python3-pil python3-cryptography python3-serial
+sudo apt install python3-bleak python3-flask python3-pil python3-cryptography python3-serial python3-picamera2
+# Packages apt does not have go in a virtual environment that can still see
+# the apt packages above (the boot service uses .venv automatically):
+python3 -m venv --system-site-packages .venv
+.venv/bin/pip install waitress
 ```
 
-On Windows, macOS, or another Linux host, install the Python dependencies in a
-virtual environment.
+Run it with `.venv/bin/python run_smartseal.py` from then on.
 
-Linux or macOS:
+Or, on any computer, in a virtual environment:
 
 ```bash
 python3 -m venv .venv
-source .venv/bin/activate
+source .venv/bin/activate          # PowerShell: .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 ```
 
-PowerShell:
+## Configure seal keys
 
-```powershell
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-```
-
-## Configure matching encryption keys
-
-The gateway reads `Gateway/keys.json`. Each seal firmware image reads its own
-local `secrets.h` under `XIAOnRF8540/SmartSeal_Encrypted/` or
-`XIAOnRF8540/Encrypted_Test_Transmitter/`. Every seal ID must have a matching
-entry in the gateway file, and that seal's firmware key and nonce prefix must
-match the entry. Use a distinct random AES key and nonce prefix for every seal.
-Never use the all-zero example values or commit secret files.
-
-For a brand-new installation, this creates random keys for seals 1 and 2:
+The gateway reads `Gateway/keys.json`. Every seal ID needs its own random AES
+key (32 hex characters) and nonce prefix (18 hex characters), and the same
+values must be in that seal's firmware `secrets.h`.
 
 ```bash
 python3 -c 'import json,secrets; from pathlib import Path; ids=(1,2); data={"seals":{str(i):{"SMARTSEAL_AES_KEY":secrets.token_hex(16),"SMARTSEAL_NONCE_PREFIX":secrets.token_hex(9)} for i in ids}}; Path("Gateway/keys.json").write_text(json.dumps(data,indent=2),encoding="utf-8")'
 chmod 600 Gateway/keys.json
 ```
 
-Change `ids` to the seal IDs you will use. When adding a seal to an existing
-installation, preserve the current key for each existing seal and add a new
-entry with fresh random values; do not regenerate keys for seals already in
-service unless you also reprovision their firmware. The gateway checks that
-each AES key and nonce prefix contain 32 and 18 hexadecimal characters,
-respectively. On POSIX systems it also refuses a key file readable by group or
-other users. Copy each seal's matching values into that seal's `secrets.h` in
-the byte-array format shown in `secrets.example.h`, and set its `SEAL_ID` to
-the corresponding ID. The old top-level single-key `keys.json` format remains
-supported as seal 1.
-
-When migrating an existing one-seal file, move its current values under ID 1
-and add one entry per new seal. The resulting structure looks like this
-(replace the labels with the actual hex strings):
-
 ```json
 {
   "seals": {
-    "1": {
-      "SMARTSEAL_AES_KEY": "existing 32-character key",
-      "SMARTSEAL_NONCE_PREFIX": "existing 18-character prefix"
-    },
-    "2": {
-      "SMARTSEAL_AES_KEY": "new 32-character key",
-      "SMARTSEAL_NONCE_PREFIX": "new 18-character prefix"
-    }
+    "1": { "SMARTSEAL_AES_KEY": "<32 hex>", "SMARTSEAL_NONCE_PREFIX": "<18 hex>" },
+    "2": { "SMARTSEAL_AES_KEY": "<32 hex>", "SMARTSEAL_NONCE_PREFIX": "<18 hex>" }
   }
 }
 ```
 
-The repository ignores local key files. For a production seal's first
-provisioning, hold D6 while powering it on to initialize sequence storage. On
-normal restarts, do not hold D6; the stored sequence continues automatically.
-If sequence storage is missing or corrupted, create a new AES key and nonce
-prefix, update both sides, then hold D6 during boot. The sensorless test
-transmitter has no button; use its build-time provisioning setting described
-below. If sequence storage is lost or corrupted, rotate its key and prefix on
-both sides before reprovisioning.
+When adding a seal, keep the existing entries and add a new one. Never share
+`keys.json` or `secrets.h`.
 
-## Build and upload the seal firmware
+## Run
 
-1. Copy `XIAOnRF8540/SmartSeal_Encrypted/secrets.example.h` to
-   `XIAOnRF8540/SmartSeal_Encrypted/secrets.h`.
-2. For each physical seal, use a unique `SEAL_ID` and enter the AES key and
-   nonce prefix assigned to that ID in `Gateway/keys.json`. Build and upload a
-   separate firmware image for each seal ID.
-3. Open `XIAOnRF8540/SmartSeal_Encrypted/SmartSeal_Encrypted.ino` in Arduino
-   IDE, select the Seeed XIAO nRF52840 Sense board and its serial port, then
-   build and upload.
-4. Open Serial Monitor at 115200 baud. The firmware initializes the ADXL345,
-   CryptoCell, persistent sequence storage, and BLE advertising.
-5. Press D6 to start or stop recording. On start, the firmware calibrates the
-   vibration sensor; keep the seal still during calibration.
-
-The firmware reads temperature from A0 and vibration from A2. It samples the
-ADXL345 over I2C at 100 Hz. The main loop runs at about 100 Hz and updates the
-advertisement every 5 seconds while recording. Vibration is detected from ADC
-deviation from a calibrated baseline; movement is detected from changes in the
-accelerometer readings. The current encrypted sketch has no separate tamper
-sensor, so its `tamper` field is always false. Vibration and movement are
-reported separately.
-
-## Build the sensorless test transmitter
-
-Use a spare XIAO nRF52840 to simulate another seal without connecting sensors
-or other components. The sketch broadcasts authenticated packets immediately
-and cycles through synthetic temperature, tamper, vibration, and movement
-values every five seconds.
-
-1. Copy `XIAOnRF8540/Encrypted_Test_Transmitter/secrets.example.h` to
-   `XIAOnRF8540/Encrypted_Test_Transmitter/secrets.h`. The example uses test
-   seal ID `2`; leave the production seal on ID `1`.
-2. Generate a fresh AES key and nonce prefix for ID 2. Add them under `"2"` in
-   `Gateway/keys.json`, and copy the same values into the test transmitter's
-   `secrets.h`. Do not reuse seal 1's key or prefix.
-3. Set `ALLOW_SEQUENCE_PROVISIONING` to `1` in `secrets.h` for the first
-   boot. Open
-   `XIAOnRF8540/Encrypted_Test_Transmitter/Encrypted_Test_Transmitter.ino` in
-   Arduino IDE, select the XIAO nRF52840 board and its serial port, then build
-   and upload.
-4. Open Serial Monitor at 115200 baud and wait for the sequence storage
-   initialization message.
-5. Set `ALLOW_SEQUENCE_PROVISIONING` back to `0` and upload again without
-   erasing the board's internal filesystem. The transmitter now starts
-   advertising and will fail closed if sequence storage is later lost or
-   corrupted. No button or jumper is needed.
-6. If storage is ever lost or corrupted, install a new key and nonce prefix in
-   both transmitter and gateway, temporarily enable provisioning, and repeat
-   these steps.
-
-Set `SEAL_ID` and matching key material in each transmitter's own
-`secrets.h`. When seal 1 and seal 2 are both configured in `Gateway/keys.json`
-and advertising, one BLE scan window can collect the latest valid packet from
-each seal. The gateway processes all collected packets and stores sequence
-state independently by seal ID. The gateway supports IDs 1 through 255.
-
-## Encrypted advertisement format
-
-The BLE manufacturer data contains the 2-byte company ID `0x5353` followed by
-a 21-byte packet:
-
-| Packet bytes | Contents |
-|---|---|
-| 0 | Magic value `0xA5` |
-| 1 | Protocol version `5` |
-| 2 | Seal ID, configured per seal (`1`–`255`) |
-| 3–6 | 32-bit little-endian sequence number |
-| 7–12 | AES-128-CCM ciphertext |
-| 13–20 | 8-byte authentication tag |
-
-The nonce is the 9-byte configured prefix followed by the 4 transmitted
-sequence bytes. The first 7 packet bytes are authenticated as additional data.
-The encrypted plaintext contains signed temperature in tenths of a degree C,
-a tamper byte, peak vibration-sensor deviation from the calibrated baseline
-as an unsigned millivolt value (zero means no detected event), and a movement
-type.
-Protocol version 5 uses millivolts; the gateway rejects version 4 and older
-packets so readings encoded in the previous unit scale are not misinterpreted.
-
-The firmware stores its sequence counter in internal flash and reserves ranges
-before using them so a normal restart does not reuse a nonce. The gateway
-stores event and seal status in `Gateway/smartseal.db`. Preserve that database
-when restarting the gateway.
-
-## Run the gateway on the Raspberry Pi
-
-From the repository root, start the gateway with real BLE scanning and local
-Ollama analysis:
-
-```bash
-export SMARTSEAL_SIMULATION=0
-export SMARTSEAL_AI_PROVIDER=ollama
-python3 Gateway/XIAO/gateway_main.py
-```
-
-Ollama must be running on the Pi with the configured vision model available.
-The default model is `moondream`.
-
-Press D6 on the seal to start recording, then wait for an advertisement. If no
-packet arrives, check that Bluetooth is enabled, the adapter is available to
-the account running Python, and the seal has the matching encrypted firmware
-and keys. The real gateway scans in consecutive two-second windows without an
-extra five-second idle delay. Since each seal refreshes its advertisement every
-five seconds, this reduces missed sequence updates. The dashboard polls the
-gateway independently every two seconds. Each window collects the latest valid
-packet per configured seal ID and processes all seals heard.
-
-## Run the dashboard
-
-Create an account from the repository root:
+Create a dashboard account once:
 
 ```bash
 python3 -m Dashboard.manage_accounts add seal-admin
 ```
 
-The command prompts for a password of at least 12 characters. The password is
-stored as a hash in the local database. There is no public registration; run
-the command again to add another account.
-
-In a separate terminal, start the dashboard:
-
-```bash
-python3 Dashboard/dashboard.py
-```
-
-To run the dashboard and gateway together in one terminal, use the repository
-root launcher instead:
+Start SmartSeal+ from the repository root:
 
 ```bash
 python3 run_smartseal.py
 ```
 
-On Windows PowerShell, run `python .\run_smartseal.py`. The launcher starts the
-dashboard before the gateway, passes through the current environment settings,
-and stops both when you press Ctrl+C. It gives the gateway time to finish its
-normal shutdown and archive the current session.
+The dashboard starts straight away: open `http://<pi-ip-address>:5000` from
+a device on the same network (`hostname -I` shows the Pi's address). Do not
+expose port 5000 to the internet.
 
-On the Raspberry Pi, the dashboard listens on all network interfaces at port
-5000. Find the Pi's LAN address with `hostname -I`, then open
-`http://<pi-ip-address>:5000` from a device on the same network. Visitors can
-view the dashboard, events, archives, and captured images without signing in.
-Sign in to enable archive deletion. This makes read-only dashboard data
-available to devices on the local network; do not forward port 5000 to the
-public internet. The dashboard uses Waitress with bounded request sizes,
-connection counts, and idle connection timeouts. HTTP traffic on the LAN is
-not encrypted, so use only a trusted network; do not enter account passwords
-over untrusted Wi-Fi.
+### Gateway sessions
 
-To start the dashboard and gateway automatically when Raspberry Pi OS boots,
-from the repository root run:
+With no session running, the dashboard shows **No gateway session active**
+and a **Start session** button. A session starts with either:
+
+- the **Start session** button on the dashboard (sign in first), or
+- the **push button on GPIO 2 (physical pin 3)**, wired to a ground pin
+  (e.g. pin 6). Presses within 2 s of the last one are ignored.
+
+While a session runs, the dashboard shows the seals, load information, route
+and camera, with a **Stop session** button at the top. Stopping (from the
+dashboard or the push button) archives the session to `Gateway/archives/` and
+the dashboard shows **Gateway session archived** with the file name, then
+the Start session button again. If the gateway cannot start (for example
+`Gateway/keys.json` is missing), the reason appears there instead.
+
+GPIO 2 is also the I2C data pin, so turn the Pi's I2C off: `sudo raspi-config`
+-> Interface Options -> I2C -> No, then reboot. The Pi 5 uses the `gpiozero`
+library with its `lgpio` backend, both included in Raspberry Pi OS. Set
+`SMARTSEAL_BUTTON_GPIO=none` to run without the button.
+
+Ctrl+C stops the session (archiving it) and then the dashboard.
+
+To start the dashboard at every boot:
 
 ```bash
 sudo bash install_smartseal_service.sh
+systemctl status smartseal.service
 ```
 
-The installer creates and enables a systemd service under the current Pi user.
-Check it with `systemctl status smartseal.service`; stop it with
-`sudo systemctl stop smartseal.service`, or disable boot startup with
-`sudo systemctl disable smartseal.service`.
-Select **Show temperature graph** to view readings over time. The graph can
-show all seal IDs or one selected seal, follows the selected live/archive event
-history, and marks the 2 °C and 8 °C limits.
-The event locations map plots GPS fixes read by the gateway when it receives
-each seal advertisement. Attach the Pi's GPS antenna with a clear view of the
-sky; the default serial port is `/dev/serial0` at 9600 baud. Configure a
-different receiver with `SMARTSEAL_GPS_PORT` and `SMARTSEAL_GPS_BAUD`. The map
-shows up to the 500 most recent located events, while each located event has
-its own coordinate in the event table and archives. Coordinates approximate
-the gateway's position at receipt time, so the Pi must travel with the cargo
-and remain within BLE range of the seals. Map tiles require internet access.
+### Photo analysis (Ollama, on the Pi)
 
-The dashboard creates `Gateway/.dashboard_secret` for persistent login
-sessions. The file is hidden on Linux and ignored by Git. Keep it private.
+When a seal reports vibration or movement, the gateway takes a photo and asks
+a vision model running on the Pi (Ollama, default `moondream`) whether the seal
+looks tampered with. The event's AI analysis column then shows one of
+`INTACT`, `POSSIBLE DAMAGE`, `DAMAGED` or `INCONCLUSIVE`, a short reason, and
+whether a person is visible. Photos never leave the Pi.
 
-When stopped with Ctrl+C, the gateway writes stored events to a timestamped CSV
-in `Gateway/archives/`, then clears the live event list. At startup, it archives
-any events left in the live list by an unclean previous stop before clearing the
-list and receiving new session events. This avoids mixing old live readings
-with a new gateway session. Deleting a saved archive removes its CSV. Captured
-images are removed only when no live event or remaining archive references
-them.
+To keep it fast:
+- the model is loaded when the gateway starts and stays in memory
+  (`keep_alive`), so no event waits for it to load;
+- the photo is shrunk to 512 px before it is sent;
+- the question is short and the answer is a fixed, short JSON shape
+  (Ollama 0.5 or newer; older versions get a plain-text answer).
 
-Events and archived CSV rows expire 90 days after their event timestamp.
-Captured images are deleted once no remaining event or archive references
-them. Cleanup runs when the gateway or dashboard initializes, and periodically
-while the dashboard is receiving requests.
+Check Ollama on the Pi:
 
-Temperature alerts below 2 °C or above 8 °C do not by themselves trigger a
-photo; vibration or movement events trigger capture and optional image
-analysis.
+```bash
+ollama list          # moondream should be listed; if not: ollama pull moondream
+ollama ps            # after the gateway starts, moondream should show as loaded
+```
 
-## Simulation without BLE hardware
+If Ollama is not running or a photo takes longer than `OLLAMA_TIMEOUT_SECONDS`,
+the event gets a sensor-only summary instead.
 
-Simulation generates packets in memory, so it can be used on a development
-computer without the XIAO, BLE adapter, or encryption key file. It uses the
-separate `Gateway/simulation/` data directory, so its sequence state and
-records do not affect production seals or the production database. The
-simulation directory is ignored by Git.
+### Environment settings
 
-PowerShell:
+| Variable | Default | Meaning |
+|---|---|---|
+| `SMARTSEAL_SIMULATION` | `0` | `1` = fake seals 1 and 2, fake GPS route, placeholder camera |
+| `SMARTSEAL_AI_PROVIDER` | `ollama` | `ollama` (photo analysis on the Pi) or `none` (sensor-only text) |
+| `OLLAMA_VISION_MODEL` | `moondream` | Vision model Ollama uses |
+| `OLLAMA_KEEP_ALIVE` | `-1` | How long the model stays loaded (`-1` = always) |
+| `OLLAMA_TIMEOUT_SECONDS` | `90` | Give up on one photo after this long |
+| `SMARTSEAL_DASHBOARD_HOST` | `0.0.0.0` on the Pi, `127.0.0.1` on Windows | Address the dashboard listens on |
+| `SMARTSEAL_DASHBOARD_PORT` | `5000` | Dashboard port |
+| `SMARTSEAL_BUTTON_GPIO` | `2` | GPIO pin of the start/stop button (`none` = no button) |
+| `SMARTSEAL_GPS_PORT` / `SMARTSEAL_GPS_BAUD` | `/dev/serial0` / `9600` | GPS receiver |
+
+### Simulation (no hardware)
 
 ```powershell
 $env:SMARTSEAL_SIMULATION = "1"
 $env:SMARTSEAL_AI_PROVIDER = "none"
-python3 Gateway/XIAO/gateway_main.py
+python .\run_smartseal.py
 ```
 
-In a second PowerShell window, set simulation mode there too before starting
-the dashboard so it reads the same simulation database:
+Simulation keeps its own data in `Gateway/simulation/`, including dashboard
+accounts: create one with `$env:SMARTSEAL_SIMULATION = "1"` set before
+`python -m Dashboard.manage_accounts add <name>`, then click Start session.
 
-```powershell
-$env:SMARTSEAL_SIMULATION = "1"
-python3 Dashboard/dashboard.py
-```
-
-To use real BLE hardware and Ollama again in PowerShell:
-
-```powershell
-$env:SMARTSEAL_SIMULATION = "0"
-$env:SMARTSEAL_AI_PROVIDER = "ollama"
-python3 Gateway/XIAO/gateway_main.py
-```
-
-Set `SMARTSEAL_SIMULATION` to `0` in both the gateway and dashboard terminals
-when returning to real data. Simulation packets are synthetic and do not use
-the seal's BLE encryption; the isolated simulation database resets its own
-replay state at gateway startup without changing production replay protection.
-
-## Optional local image analysis
-
-The gateway uses Ollama locally when it captures an image. Install and run
-Ollama on the Pi with a vision model such as `moondream`. The gateway accepts
-only loopback Ollama URLs. To use sensor-only fallback text, set
-`SMARTSEAL_AI_PROVIDER=none`. The active analyzer does not use OpenAI or send
-images to an external AI provider.
-
-## Tests and syntax check
-
-Run the automated tests from the repository root:
+## Tests
 
 ```bash
-python3 -m unittest discover -s tests -p 'test_*.py' -v
+python3 -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-Manual Raspberry Pi tools and hardware diagnostics are in `tests/manual/`.
-They are not part of the automated test suite.
-
-To compile-check the Python programs without running them:
-
-```bash
-python3 -m compileall -q Gateway Dashboard GATT tests
-```
-
-## Main paths
-
-```text
-XIAOnRF8540/SmartSeal_Encrypted/   Encrypted BLE seal firmware
-XIAOnRF8540/Encrypted_Test_Transmitter/ Sensorless encrypted BLE test sender
-Gateway/ble_scanner.py             Advertisement decryption and validation
-Gateway/XIAO/                      XIAO advertisement gateway entry point
-Gateway/gateway_main.py            Event handling
-Gateway/database.py                SQLite storage, retention, and CSV archives
-Dashboard/                         Flask dashboard and account management
-Gateway/keys.json                  Local gateway secrets (ignored by Git)
-GATT/                              Separate legacy BLE GATT implementation
-tests/                              Automated tests and manual hardware tools
-```
-
-`Gateway/` contains the active BLE advertising gateway programs and their
-runtime data. GATT code, including the legacy accelerometer receiver, is kept
-separately under `GATT/` and is not imported by the advertising gateway.
-Gateway tests and hardware diagnostics are kept under `tests/`.
+Scripts in `tests/manual/` check the camera, GPS, raw BLE advertisements and
+database tables on the Pi.
