@@ -59,5 +59,6 @@ EOF
 chmod 0644 "${unit_file}"
 systemctl daemon-reload
 systemctl enable --now smartseal.service
-echo "SmartSeal is enabled at boot and running now: open http://<pi-ip-address>:5000"
+echo "SmartSeal is enabled at boot and running now: open http://<pi-ip-address>:5000 on the local network."
+echo "To keep LAN viewing and optionally configure Tailscale HTTPS, run enable_smartseal_tailscale.sh."
 echo "Start a session with the button on GPIO 2 (pin 3) or the dashboard's Start session button."

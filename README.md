@@ -261,6 +261,31 @@ sudo bash install_smartseal_service.sh
 systemctl status smartseal.service
 ```
 
+To keep viewing available from devices on the same LAN, run this from the
+repository root on the Pi:
+
+```bash
+sudo bash enable_smartseal_tailscale.sh
+```
+
+The dashboard is viewable on the LAN at `http://<pi-ip-address>:5000`, even if
+Tailscale is unavailable. The script enables secure session cookies, so login
+will not persist over plain HTTP. If Tailscale is installed and connected, the
+script also configures Tailscale Serve for private HTTPS or preserves an
+existing Serve route. Sign in and manage gateway sessions or archives through
+the HTTPS URL shown by `sudo tailscale serve status`. If Tailscale is not
+available, the dashboard remains view-only over the LAN until HTTPS management
+access is configured. Do not enable Tailscale Funnel or forward port 5000 on
+the router. Tailscale Serve uses background mode and resumes after reboot.
+
+Check the service and listener after setup:
+
+```bash
+sudo systemctl status --no-pager -l smartseal.service
+sudo ss -lntp | grep ':5000'   # should show 0.0.0.0:5000 for LAN access
+sudo tailscale serve status
+```
+
 ### Photo analysis (Ollama, on the Pi)
 
 When a seal reports vibration or movement, the gateway takes a photo and asks
